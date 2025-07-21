@@ -1,0 +1,359 @@
+(define-non-fungible-token reputation-nft uint)
+
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-unauthorized (err u102))
+(define-constant err-already-exists (err u103))
+(define-constant err-invalid-rating (err u104))
+(define-constant err-job-not-completed (err u105))
+(define-constant err-already-rated (err u106))
+(define-constant err-invalid-freelancer (err u107))
+
+(define-data-var next-nft-id uint u1)
+(define-data-var next-job-id uint u1)
+
+(define-map jobs
+    uint
+    {
+        client: principal,
+        freelancer: principal,
+        title: (string-ascii 100),
+        description: (string-ascii 500),
+        skill-category: (string-ascii 50),
+        payment-amount: uint,
+        created-at: uint,
+        completed-at: (optional uint),
+        status: (string-ascii 20),
+        client-confirmed: bool,
+        freelancer-confirmed: bool,
+    }
+)
+
+(define-map job-ratings
+    uint
+    {
+        job-id: uint,
+        rating: uint,
+        feedback: (string-ascii 500),
+        rated-by: principal,
+        rated-at: uint,
+    }
+)
+
+(define-map reputation-nfts
+    uint
+    {
+        job-id: uint,
+        freelancer: principal,
+        skill-category: (string-ascii 50),
+        rating: uint,
+        payment-amount: uint,
+        minted-at: uint,
+        client: principal,
+    }
+)
+
+(define-map freelancer-stats
+    principal
+    {
+        total-jobs: uint,
+        total-earnings: uint,
+        average-rating: uint,
+        rating-sum: uint,
+        completed-jobs: uint,
+    }
+)
+
+(define-map client-stats
+    principal
+    {
+        total-jobs-posted: uint,
+        total-spent: uint,
+        jobs-completed: uint,
+    }
+)
+
+(define-map skill-reputation
+    principal
+    {
+        skill: (string-ascii 50),
+        jobs-count: uint,
+        rating-sum: uint,
+        average-rating: uint,
+    }
+)
+
+(define-read-only (get-last-token-id)
+    (- (var-get next-nft-id) u1)
+)
+
+(define-read-only (get-token-uri (token-id uint))
+    (ok (some "https://reputation-nft.com/metadata/"))
+)
+
+(define-read-only (get-owner (token-id uint))
+    (ok (nft-get-owner? reputation-nft token-id))
+)
+
+(define-public (transfer
+        (token-id uint)
+        (sender principal)
+        (recipient principal)
+    )
+    (begin
+        (asserts! (is-eq tx-sender sender) err-unauthorized)
+        (nft-transfer? reputation-nft token-id sender recipient)
+    )
+)
+
+(define-public (create-job
+        (freelancer principal)
+        (title (string-ascii 100))
+        (description (string-ascii 500))
+        (skill-category (string-ascii 50))
+        (payment-amount uint)
+    )
+    (let ((job-id (var-get next-job-id)))
+        (asserts! (not (is-eq tx-sender freelancer)) err-invalid-freelancer)
+        (map-set jobs job-id {
+            client: tx-sender,
+            freelancer: freelancer,
+            title: title,
+            description: description,
+            skill-category: skill-category,
+            payment-amount: payment-amount,
+            created-at: stacks-block-height,
+            completed-at: none,
+            status: "active",
+            client-confirmed: false,
+            freelancer-confirmed: false,
+        })
+        (var-set next-job-id (+ job-id u1))
+        (update-client-stats tx-sender u1 u0 u0)
+        (ok job-id)
+    )
+)
+
+(define-public (complete-job (job-id uint))
+    (let ((job (unwrap! (map-get? jobs job-id) err-not-found)))
+        (asserts! (is-eq tx-sender (get freelancer job)) err-unauthorized)
+        (asserts! (is-eq (get status job) "active") err-job-not-completed)
+        (map-set jobs job-id
+            (merge job {
+                status: "pending-confirmation",
+                completed-at: (some stacks-block-height),
+                freelancer-confirmed: true,
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (confirm-completion (job-id uint))
+    (let ((job (unwrap! (map-get? jobs job-id) err-not-found)))
+        (asserts! (is-eq tx-sender (get client job)) err-unauthorized)
+        (asserts! (is-eq (get status job) "pending-confirmation")
+            err-job-not-completed
+        )
+        (asserts! (get freelancer-confirmed job) err-job-not-completed)
+        (map-set jobs job-id
+            (merge job {
+                status: "completed",
+                client-confirmed: true,
+            })
+        )
+        (update-freelancer-stats (get freelancer job) u1 (get payment-amount job)
+            u0 u0 u1
+        )
+        (update-client-stats (get client job) u0 (get payment-amount job) u1)
+        (ok true)
+    )
+)
+
+(define-public (rate-job
+        (job-id uint)
+        (rating uint)
+        (feedback (string-ascii 500))
+    )
+    (let ((job (unwrap! (map-get? jobs job-id) err-not-found)))
+        (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+        (asserts! (is-eq (get status job) "completed") err-job-not-completed)
+        (asserts! (is-eq tx-sender (get client job)) err-unauthorized)
+        (asserts! (is-none (map-get? job-ratings job-id)) err-already-rated)
+        (map-set job-ratings job-id {
+            job-id: job-id,
+            rating: rating,
+            feedback: feedback,
+            rated-by: tx-sender,
+            rated-at: stacks-block-height,
+        })
+        (update-freelancer-stats (get freelancer job) u0 u0 rating u1 u0)
+        (update-skill-reputation (get freelancer job) (get skill-category job)
+            rating
+        )
+        (ok true)
+    )
+)
+
+(define-public (mint-reputation-nft (job-id uint))
+    (let (
+            (job (unwrap! (map-get? jobs job-id) err-not-found))
+            (rating-data (unwrap! (map-get? job-ratings job-id) err-not-found))
+            (nft-id (var-get next-nft-id))
+        )
+        (asserts! (is-eq (get status job) "completed") err-job-not-completed)
+        (asserts! (is-eq tx-sender (get freelancer job)) err-unauthorized)
+        (try! (nft-mint? reputation-nft nft-id tx-sender))
+        (map-set reputation-nfts nft-id {
+            job-id: job-id,
+            freelancer: (get freelancer job),
+            skill-category: (get skill-category job),
+            rating: (get rating rating-data),
+            payment-amount: (get payment-amount job),
+            minted-at: stacks-block-height,
+            client: (get client job),
+        })
+        (var-set next-nft-id (+ nft-id u1))
+        (ok nft-id)
+    )
+)
+
+(define-private (update-freelancer-stats
+        (freelancer principal)
+        (jobs-inc uint)
+        (earnings-inc uint)
+        (rating uint)
+        (rating-count uint)
+        (completed-inc uint)
+    )
+    (let ((current-stats (default-to {
+            total-jobs: u0,
+            total-earnings: u0,
+            average-rating: u0,
+            rating-sum: u0,
+            completed-jobs: u0,
+        }
+            (map-get? freelancer-stats freelancer)
+        )))
+        (let (
+                (new-total-jobs (+ (get total-jobs current-stats) jobs-inc))
+                (new-total-earnings (+ (get total-earnings current-stats) earnings-inc))
+                (new-rating-sum (+ (get rating-sum current-stats) rating))
+                (new-completed-jobs (+ (get completed-jobs current-stats) completed-inc))
+                (total-ratings (if (> rating-count u0)
+                    (+ rating-count
+                        (if (> (get rating-sum current-stats) u0)
+                            u1
+                            u0
+                        ))
+                    u0
+                ))
+            )
+            (map-set freelancer-stats freelancer {
+                total-jobs: new-total-jobs,
+                total-earnings: new-total-earnings,
+                average-rating: (if (> total-ratings u0)
+                    (/ new-rating-sum total-ratings)
+                    u0
+                ),
+                rating-sum: new-rating-sum,
+                completed-jobs: new-completed-jobs,
+            })
+        )
+    )
+)
+
+(define-private (update-client-stats
+        (client principal)
+        (jobs-inc uint)
+        (spent-inc uint)
+        (completed-inc uint)
+    )
+    (let ((current-stats (default-to {
+            total-jobs-posted: u0,
+            total-spent: u0,
+            jobs-completed: u0,
+        }
+            (map-get? client-stats client)
+        )))
+        (map-set client-stats client {
+            total-jobs-posted: (+ (get total-jobs-posted current-stats) jobs-inc),
+            total-spent: (+ (get total-spent current-stats) spent-inc),
+            jobs-completed: (+ (get jobs-completed current-stats) completed-inc),
+        })
+    )
+)
+
+(define-private (update-skill-reputation
+        (freelancer principal)
+        (skill (string-ascii 50))
+        (rating uint)
+    )
+    (let ((current-rep (default-to {
+            skill: skill,
+            jobs-count: u0,
+            rating-sum: u0,
+            average-rating: u0,
+        }
+            (map-get? skill-reputation freelancer)
+        )))
+        (let (
+                (new-jobs-count (+ (get jobs-count current-rep) u1))
+                (new-rating-sum (+ (get rating-sum current-rep) rating))
+            )
+            (map-set skill-reputation freelancer {
+                skill: skill,
+                jobs-count: new-jobs-count,
+                rating-sum: new-rating-sum,
+                average-rating: (/ new-rating-sum new-jobs-count),
+            })
+        )
+    )
+)
+
+(define-read-only (get-job (job-id uint))
+    (map-get? jobs job-id)
+)
+
+(define-read-only (get-job-rating (job-id uint))
+    (map-get? job-ratings job-id)
+)
+
+(define-read-only (get-reputation-nft (nft-id uint))
+    (map-get? reputation-nfts nft-id)
+)
+
+(define-read-only (get-freelancer-stats (freelancer principal))
+    (map-get? freelancer-stats freelancer)
+)
+
+(define-read-only (get-client-stats (client principal))
+    (map-get? client-stats client)
+)
+
+(define-read-only (get-skill-reputation (freelancer principal))
+    (map-get? skill-reputation freelancer)
+)
+
+(define-read-only (get-freelancer-reputation-score (freelancer principal))
+    (let ((stats (get-freelancer-stats freelancer)))
+        (match stats
+            some-stats (get average-rating some-stats)
+            u0
+        )
+    )
+)
+
+(define-read-only (get-freelancer-nft-count (freelancer principal))
+    (let ((stats (get-freelancer-stats freelancer)))
+        (match stats
+            some-stats (get completed-jobs some-stats)
+            u0
+        )
+    )
+)
+
+(define-read-only (uint-to-ascii (value uint))
+    "metadata"
+)
