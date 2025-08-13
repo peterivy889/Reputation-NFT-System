@@ -9,9 +9,13 @@
 (define-constant err-job-not-completed (err u105))
 (define-constant err-already-rated (err u106))
 (define-constant err-invalid-freelancer (err u107))
+(define-constant err-badge-expired (err u108))
+(define-constant err-insufficient-rating (err u109))
+(define-constant err-badge-exists (err u110))
 
 (define-data-var next-nft-id uint u1)
 (define-data-var next-job-id uint u1)
+(define-data-var badge-validity-duration uint u144)
 
 (define-map jobs
     uint
@@ -81,6 +85,21 @@
         jobs-count: uint,
         rating-sum: uint,
         average-rating: uint,
+    }
+)
+
+(define-map reputation-badges
+    {
+        freelancer: principal,
+        skill: (string-ascii 50),
+    }
+    {
+        badge-level: (string-ascii 20),
+        minimum-rating: uint,
+        jobs-required: uint,
+        issued-at: uint,
+        expires-at: uint,
+        is-active: bool,
     }
 )
 
@@ -356,4 +375,132 @@
 
 (define-read-only (uint-to-ascii (value uint))
     "metadata"
+)
+
+(define-public (create-reputation-badge
+        (skill (string-ascii 50))
+        (minimum-rating uint)
+        (jobs-required uint)
+    )
+    (let (
+            (freelancer tx-sender)
+            (skill-data (unwrap! (map-get? skill-reputation freelancer) err-not-found))
+            (badge-key {
+                freelancer: freelancer,
+                skill: skill,
+            })
+            (current-badge (map-get? reputation-badges badge-key))
+        )
+        (asserts! (is-eq (get skill skill-data) skill) err-not-found)
+        (asserts! (>= (get average-rating skill-data) minimum-rating)
+            err-insufficient-rating
+        )
+        (asserts! (>= (get jobs-count skill-data) jobs-required)
+            err-insufficient-rating
+        )
+        (asserts! (is-none current-badge) err-badge-exists)
+        (let (
+                (badge-level (get-badge-level (get average-rating skill-data)
+                    (get jobs-count skill-data)
+                ))
+                (expires-at (+ stacks-block-height (var-get badge-validity-duration)))
+            )
+            (map-set reputation-badges badge-key {
+                badge-level: badge-level,
+                minimum-rating: minimum-rating,
+                jobs-required: jobs-required,
+                issued-at: stacks-block-height,
+                expires-at: expires-at,
+                is-active: true,
+            })
+            (ok badge-level)
+        )
+    )
+)
+
+(define-public (renew-reputation-badge (skill (string-ascii 50)))
+    (let (
+            (freelancer tx-sender)
+            (skill-data (unwrap! (map-get? skill-reputation freelancer) err-not-found))
+            (badge-key {
+                freelancer: freelancer,
+                skill: skill,
+            })
+            (current-badge (unwrap! (map-get? reputation-badges badge-key) err-not-found))
+        )
+        (asserts! (is-eq (get skill skill-data) skill) err-not-found)
+        (asserts!
+            (>= (get average-rating skill-data)
+                (get minimum-rating current-badge)
+            )
+            err-insufficient-rating
+        )
+        (asserts!
+            (>= (get jobs-count skill-data) (get jobs-required current-badge))
+            err-insufficient-rating
+        )
+        (let (
+                (new-badge-level (get-badge-level (get average-rating skill-data)
+                    (get jobs-count skill-data)
+                ))
+                (new-expires-at (+ stacks-block-height (var-get badge-validity-duration)))
+            )
+            (map-set reputation-badges badge-key
+                (merge current-badge {
+                    badge-level: new-badge-level,
+                    issued-at: stacks-block-height,
+                    expires-at: new-expires-at,
+                    is-active: true,
+                })
+            )
+            (ok new-badge-level)
+        )
+    )
+)
+
+(define-read-only (is-badge-valid
+        (freelancer principal)
+        (skill (string-ascii 50))
+    )
+    (let (
+            (badge-key {
+                freelancer: freelancer,
+                skill: skill,
+            })
+            (badge-data (map-get? reputation-badges badge-key))
+        )
+        (match badge-data
+            some-badge (and
+                (get is-active some-badge)
+                (<= stacks-block-height (get expires-at some-badge))
+            )
+            false
+        )
+    )
+)
+
+(define-read-only (get-reputation-badge
+        (freelancer principal)
+        (skill (string-ascii 50))
+    )
+    (map-get? reputation-badges {
+        freelancer: freelancer,
+        skill: skill,
+    })
+)
+
+(define-private (get-badge-level
+        (rating uint)
+        (jobs-count uint)
+    )
+    (if (and (>= rating u45) (>= jobs-count u20))
+        "expert"
+        (if (and (>= rating u40) (>= jobs-count u10))
+            "advanced"
+            (if (and (>= rating u35) (>= jobs-count u5))
+                "intermediate"
+                "beginner"
+            )
+        )
+    )
 )
