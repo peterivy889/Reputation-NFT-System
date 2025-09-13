@@ -12,10 +12,17 @@
 (define-constant err-badge-expired (err u108))
 (define-constant err-insufficient-rating (err u109))
 (define-constant err-badge-exists (err u110))
+(define-constant err-dispute-not-found (err u111))
+(define-constant err-dispute-already-resolved (err u112))
+(define-constant err-dispute-timeout (err u113))
+(define-constant err-invalid-dispute-reason (err u114))
+(define-constant err-dispute-already-exists (err u115))
 
 (define-data-var next-nft-id uint u1)
 (define-data-var next-job-id uint u1)
 (define-data-var badge-validity-duration uint u144)
+(define-data-var next-dispute-id uint u1)
+(define-data-var dispute-resolution-timeout uint u144)
 
 (define-map jobs
     uint
@@ -101,6 +108,28 @@
         expires-at: uint,
         is-active: bool,
     }
+)
+
+(define-map disputes
+    uint
+    {
+        job-id: uint,
+        complainant: principal,
+        respondent: principal,
+        dispute-reason: (string-ascii 20),
+        evidence: (string-ascii 500),
+        created-at: uint,
+        status: (string-ascii 20),
+        resolution: (optional (string-ascii 500)),
+        resolved-at: (optional uint),
+        resolver: (optional principal),
+        compensation-amount: uint,
+    }
+)
+
+(define-map job-disputes
+    uint
+    uint
 )
 
 (define-read-only (get-last-token-id)
@@ -235,6 +264,128 @@
         })
         (var-set next-nft-id (+ nft-id u1))
         (ok nft-id)
+    )
+)
+
+(define-public (create-dispute
+        (job-id uint)
+        (dispute-reason (string-ascii 20))
+        (evidence (string-ascii 500))
+    )
+    (let (
+            (job (unwrap! (map-get? jobs job-id) err-not-found))
+            (dispute-id (var-get next-dispute-id))
+            (complainant tx-sender)
+            (respondent (if (is-eq tx-sender (get client job))
+                (get freelancer job)
+                (get client job)
+            ))
+        )
+        (asserts!
+            (or
+                (is-eq tx-sender (get client job))
+                (is-eq tx-sender (get freelancer job))
+            )
+            err-unauthorized
+        )
+        (asserts!
+            (or
+                (is-eq dispute-reason "non-payment")
+                (is-eq dispute-reason "poor-quality")
+                (is-eq dispute-reason "scope-change")
+                (is-eq dispute-reason "communication")
+                (is-eq dispute-reason "other")
+            )
+            err-invalid-dispute-reason
+        )
+        (asserts! (is-none (map-get? job-disputes job-id))
+            err-dispute-already-exists
+        )
+        (map-set disputes dispute-id {
+            job-id: job-id,
+            complainant: complainant,
+            respondent: respondent,
+            dispute-reason: dispute-reason,
+            evidence: evidence,
+            created-at: stacks-block-height,
+            status: "open",
+            resolution: none,
+            resolved-at: none,
+            resolver: none,
+            compensation-amount: u0,
+        })
+        (map-set job-disputes job-id dispute-id)
+        (var-set next-dispute-id (+ dispute-id u1))
+        (ok dispute-id)
+    )
+)
+
+(define-public (resolve-dispute
+        (dispute-id uint)
+        (resolution (string-ascii 500))
+        (compensation-amount uint)
+    )
+    (let (
+            (dispute (unwrap! (map-get? disputes dispute-id) err-dispute-not-found))
+            (job (unwrap! (map-get? jobs (get job-id dispute)) err-not-found))
+            (complainant-stats (get-freelancer-stats (get complainant dispute)))
+            (respondent-stats (get-freelancer-stats (get respondent dispute)))
+        )
+        (asserts! (is-eq (get status dispute) "open")
+            err-dispute-already-resolved
+        )
+        (asserts!
+            (< (+ (get created-at dispute) (var-get dispute-resolution-timeout))
+                stacks-block-height
+            )
+            err-dispute-timeout
+        )
+        (let (
+                (complainant-score (match complainant-stats
+                    some-stats (get average-rating some-stats)
+                    u0
+                ))
+                (respondent-score (match respondent-stats
+                    some-stats (get average-rating some-stats)
+                    u0
+                ))
+                (auto-resolution (get-auto-resolution (get dispute-reason dispute)
+                    complainant-score respondent-score
+                    (get payment-amount job)
+                ))
+            )
+            (map-set disputes dispute-id
+                (merge dispute {
+                    status: "resolved",
+                    resolution: (some resolution),
+                    resolved-at: (some stacks-block-height),
+                    resolver: (some contract-owner),
+                    compensation-amount: compensation-amount,
+                })
+            )
+            (ok auto-resolution)
+        )
+    )
+)
+
+(define-private (get-auto-resolution
+        (reason (string-ascii 20))
+        (complainant-score uint)
+        (respondent-score uint)
+        (job-amount uint)
+    )
+    (if (is-eq reason "non-payment")
+        (if (> complainant-score respondent-score)
+            (/ job-amount u1)
+            (/ job-amount u2)
+        )
+        (if (is-eq reason "poor-quality")
+            (if (> respondent-score complainant-score)
+                u0
+                (/ job-amount u4)
+            )
+            (/ job-amount u10)
+        )
     )
 )
 
@@ -487,6 +638,40 @@
         freelancer: freelancer,
         skill: skill,
     })
+)
+
+(define-read-only (get-dispute (dispute-id uint))
+    (map-get? disputes dispute-id)
+)
+
+(define-read-only (get-dispute-status (dispute-id uint))
+    (let ((dispute-data (map-get? disputes dispute-id)))
+        (match dispute-data
+            some-dispute (get status some-dispute)
+            "not-found"
+        )
+    )
+)
+
+(define-read-only (is-dispute-expired (dispute-id uint))
+    (let ((dispute-data (map-get? disputes dispute-id)))
+        (match dispute-data
+            some-dispute (> stacks-block-height
+                (+ (get created-at some-dispute)
+                    (var-get dispute-resolution-timeout)
+                ))
+            true
+        )
+    )
+)
+
+(define-read-only (get-job-dispute (job-id uint))
+    (let ((dispute-id (map-get? job-disputes job-id)))
+        (match dispute-id
+            some-id (map-get? disputes some-id)
+            none
+        )
+    )
 )
 
 (define-private (get-badge-level
