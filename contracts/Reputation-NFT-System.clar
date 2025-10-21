@@ -17,12 +17,19 @@
 (define-constant err-dispute-timeout (err u113))
 (define-constant err-invalid-dispute-reason (err u114))
 (define-constant err-dispute-already-exists (err u115))
+(define-constant err-portfolio-not-found (err u116))
+(define-constant err-portfolio-already-exists (err u117))
+(define-constant err-portfolio-unauthorized (err u118))
+(define-constant err-invalid-portfolio-data (err u119))
+(define-constant err-portfolio-already-endorsed (err u120))
+(define-constant err-portfolio-job-mismatch (err u121))
 
 (define-data-var next-nft-id uint u1)
 (define-data-var next-job-id uint u1)
 (define-data-var badge-validity-duration uint u144)
 (define-data-var next-dispute-id uint u1)
 (define-data-var dispute-resolution-timeout uint u144)
+(define-data-var next-portfolio-id uint u1)
 
 (define-map jobs
     uint
@@ -129,6 +136,51 @@
 
 (define-map job-disputes
     uint
+    uint
+)
+
+(define-map portfolio-entries
+    uint
+    {
+        portfolio-id: uint,
+        freelancer: principal,
+        title: (string-ascii 100),
+        description: (string-ascii 500),
+        work-samples: (string-ascii 500),
+        skill-category: (string-ascii 50),
+        linked-job-id: (optional uint),
+        created-at: uint,
+        updated-at: uint,
+        is-active: bool,
+        verification-status: (string-ascii 20),
+        endorsement-count: uint,
+    }
+)
+
+(define-map portfolio-endorsements
+    {
+        portfolio-id: uint,
+        endorser: principal,
+    }
+    {
+        endorsed-at: uint,
+        endorsement-note: (string-ascii 200),
+        verified-work: bool,
+    }
+)
+
+(define-map portfolio-statistics
+    uint
+    {
+        view-count: uint,
+        endorsement-count: uint,
+        verification-count: uint,
+        last-updated: uint,
+    }
+)
+
+(define-map freelancer-portfolio-count
+    principal
     uint
 )
 
@@ -687,5 +739,229 @@
                 "beginner"
             )
         )
+    )
+)
+
+;; =================================
+;; PORTFOLIO MANAGEMENT SYSTEM
+;; =================================
+
+(define-public (create-portfolio-entry
+        (title (string-ascii 100))
+        (description (string-ascii 500))
+        (work-samples (string-ascii 500))
+        (skill-category (string-ascii 50))
+    )
+    (let ((portfolio-id (var-get next-portfolio-id)))
+        (asserts! (> (len title) u0) err-invalid-portfolio-data)
+        (asserts! (> (len description) u0) err-invalid-portfolio-data)
+        (asserts! (> (len skill-category) u0) err-invalid-portfolio-data)
+        (map-set portfolio-entries portfolio-id {
+            portfolio-id: portfolio-id,
+            freelancer: tx-sender,
+            title: title,
+            description: description,
+            work-samples: work-samples,
+            skill-category: skill-category,
+            linked-job-id: none,
+            created-at: stacks-block-height,
+            updated-at: stacks-block-height,
+            is-active: true,
+            verification-status: "unverified",
+            endorsement-count: u0,
+        })
+        (map-set portfolio-statistics portfolio-id {
+            view-count: u0,
+            endorsement-count: u0,
+            verification-count: u0,
+            last-updated: stacks-block-height,
+        })
+        (let ((current-count (default-to u0 (map-get? freelancer-portfolio-count tx-sender))))
+            (map-set freelancer-portfolio-count tx-sender (+ current-count u1))
+        )
+        (var-set next-portfolio-id (+ portfolio-id u1))
+        (ok portfolio-id)
+    )
+)
+
+(define-public (update-portfolio-entry
+        (portfolio-id uint)
+        (title (string-ascii 100))
+        (description (string-ascii 500))
+        (work-samples (string-ascii 500))
+        (skill-category (string-ascii 50))
+    )
+    (let ((portfolio (unwrap! (map-get? portfolio-entries portfolio-id) err-portfolio-not-found)))
+        (asserts! (is-eq tx-sender (get freelancer portfolio)) err-portfolio-unauthorized)
+        (asserts! (get is-active portfolio) err-portfolio-not-found)
+        (asserts! (> (len title) u0) err-invalid-portfolio-data)
+        (asserts! (> (len description) u0) err-invalid-portfolio-data)
+        (asserts! (> (len skill-category) u0) err-invalid-portfolio-data)
+        (map-set portfolio-entries portfolio-id
+            (merge portfolio {
+                title: title,
+                description: description,
+                work-samples: work-samples,
+                skill-category: skill-category,
+                updated-at: stacks-block-height,
+            })
+        )
+        (update-portfolio-stats portfolio-id u0 u0 u0)
+        (ok true)
+    )
+)
+
+(define-public (link-portfolio-to-job
+        (portfolio-id uint)
+        (job-id uint)
+    )
+    (let (
+            (portfolio (unwrap! (map-get? portfolio-entries portfolio-id) err-portfolio-not-found))
+            (job (unwrap! (map-get? jobs job-id) err-not-found))
+        )
+        (asserts! (is-eq tx-sender (get freelancer portfolio)) err-portfolio-unauthorized)
+        (asserts! (is-eq tx-sender (get freelancer job)) err-portfolio-job-mismatch)
+        (asserts! (is-eq (get status job) "completed") err-job-not-completed)
+        (asserts! (get is-active portfolio) err-portfolio-not-found)
+        (map-set portfolio-entries portfolio-id
+            (merge portfolio {
+                linked-job-id: (some job-id),
+                verification-status: "job-linked",
+                updated-at: stacks-block-height,
+            })
+        )
+        (update-portfolio-stats portfolio-id u0 u0 u1)
+        (ok true)
+    )
+)
+
+(define-public (endorse-portfolio-item
+        (portfolio-id uint)
+        (endorsement-note (string-ascii 200))
+        (verified-work bool)
+    )
+    (let (
+            (portfolio (unwrap! (map-get? portfolio-entries portfolio-id) err-portfolio-not-found))
+            (endorsement-key {
+                portfolio-id: portfolio-id,
+                endorser: tx-sender,
+            })
+            (existing-endorsement (map-get? portfolio-endorsements endorsement-key))
+        )
+        (asserts! (get is-active portfolio) err-portfolio-not-found)
+        (asserts! (not (is-eq tx-sender (get freelancer portfolio))) err-portfolio-unauthorized)
+        (asserts! (is-none existing-endorsement) err-portfolio-already-endorsed)
+        (map-set portfolio-endorsements endorsement-key {
+            endorsed-at: stacks-block-height,
+            endorsement-note: endorsement-note,
+            verified-work: verified-work,
+        })
+        (let ((current-count (get endorsement-count portfolio)))
+            (map-set portfolio-entries portfolio-id
+                (merge portfolio {
+                    endorsement-count: (+ current-count u1),
+                    updated-at: stacks-block-height,
+                })
+            )
+        )
+        (update-portfolio-stats portfolio-id u0 u1 (if verified-work u1 u0))
+        (ok true)
+    )
+)
+
+(define-public (delete-portfolio-entry (portfolio-id uint))
+    (let ((portfolio (unwrap! (map-get? portfolio-entries portfolio-id) err-portfolio-not-found)))
+        (asserts! (is-eq tx-sender (get freelancer portfolio)) err-portfolio-unauthorized)
+        (asserts! (get is-active portfolio) err-portfolio-not-found)
+        (map-set portfolio-entries portfolio-id
+            (merge portfolio {
+                is-active: false,
+                updated-at: stacks-block-height,
+            })
+        )
+        (let ((current-count (default-to u0 (map-get? freelancer-portfolio-count tx-sender))))
+            (map-set freelancer-portfolio-count tx-sender 
+                (if (> current-count u0) (- current-count u1) u0)
+            )
+        )
+        (ok true)
+    )
+)
+
+;; =================================
+;; PORTFOLIO READ-ONLY FUNCTIONS
+;; =================================
+
+(define-read-only (get-portfolio-entry (portfolio-id uint))
+    (map-get? portfolio-entries portfolio-id)
+)
+
+(define-read-only (get-portfolio-statistics (portfolio-id uint))
+    (map-get? portfolio-statistics portfolio-id)
+)
+
+(define-read-only (get-portfolio-endorsement
+        (portfolio-id uint)
+        (endorser principal)
+    )
+    (map-get? portfolio-endorsements {
+        portfolio-id: portfolio-id,
+        endorser: endorser,
+    })
+)
+
+(define-read-only (get-freelancer-portfolio-count (freelancer principal))
+    (default-to u0 (map-get? freelancer-portfolio-count freelancer))
+)
+
+(define-read-only (is-portfolio-active (portfolio-id uint))
+    (let ((portfolio (map-get? portfolio-entries portfolio-id)))
+        (match portfolio
+            some-portfolio (get is-active some-portfolio)
+            false
+        )
+    )
+)
+
+(define-read-only (is-portfolio-verified (portfolio-id uint))
+    (let ((portfolio (map-get? portfolio-entries portfolio-id)))
+        (match portfolio
+            some-portfolio (or 
+                (is-eq (get verification-status some-portfolio) "job-linked")
+                (is-eq (get verification-status some-portfolio) "client-verified")
+            )
+            false
+        )
+    )
+)
+
+(define-read-only (get-next-portfolio-id)
+    (var-get next-portfolio-id)
+)
+
+;; =================================
+;; PORTFOLIO HELPER FUNCTIONS
+;; =================================
+
+(define-private (update-portfolio-stats
+        (portfolio-id uint)
+        (view-increment uint)
+        (endorsement-increment uint)
+        (verification-increment uint)
+    )
+    (let ((current-stats (default-to {
+            view-count: u0,
+            endorsement-count: u0,
+            verification-count: u0,
+            last-updated: u0,
+        }
+            (map-get? portfolio-statistics portfolio-id)
+        )))
+        (map-set portfolio-statistics portfolio-id {
+            view-count: (+ (get view-count current-stats) view-increment),
+            endorsement-count: (+ (get endorsement-count current-stats) endorsement-increment),
+            verification-count: (+ (get verification-count current-stats) verification-increment),
+            last-updated: stacks-block-height,
+        })
     )
 )
